@@ -31,6 +31,32 @@ DEFAULT_MP_META_CSV = (DEFAULT_DATA_ROOT / "MR" / "Materials_for_Wannier_Functio
 DEFAULT_BAND_DIR = (DEFAULT_DATA_ROOT / "Band").resolve()
 
 
+@lru_cache(maxsize=1024)
+def _cached_vasprun_efermi(path_text: str, mtime_ns: int, size: int) -> Optional[float]:
+    """Read and cache the Fermi energy from a self-consistent vasprun.xml."""
+    try:
+        with open(path_text, "rb") as source:
+            for _, elem in ET.iterparse(source, events=("end",)):
+                if elem.tag.split("}")[-1] == "i" and elem.attrib.get("name") == "efermi":
+                    try:
+                        return float((elem.text or "").strip())
+                    except (TypeError, ValueError):
+                        return None
+                elem.clear()
+    except (OSError, ET.ParseError):
+        return None
+    return None
+
+
+def _read_vasprun_efermi(path: Path) -> Optional[float]:
+    """Return a cached Fermi energy, invalidating the cache if the file changes."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return _cached_vasprun_efermi(str(path), stat.st_mtime_ns, stat.st_size)
+
+
 def normalize_base_url(value: str) -> str:
     """Normalize an externally visible URL prefix such as /plausible."""
     text = (value or "").strip()
@@ -2266,8 +2292,8 @@ def create_app(test_config: Optional[Dict[str, Any]] = None) -> Flask:
         })
 
     # ------------------------- Band structure APIs -------------------------
-    def _parse_vasprun_bands(path: Path) -> Optional[Dict[str, object]]:
-        """Parse minimal band info from vasprun.xml (k-point list + eigenvalues, shifted by Efermi)."""
+    def _parse_vasprun_bands(path: Path, reference_efermi: Optional[float] = None) -> Optional[Dict[str, object]]:
+        """Parse band eigenvalues and shift them to the selected Fermi reference."""
         try:
             tree = ET.parse(path)
             root = tree.getroot()
@@ -2330,7 +2356,8 @@ def create_app(test_config: Optional[Dict[str, Any]] = None) -> Flask:
         nbands = len(k_spin[0])
         nk = len(k_spin)
         bands: List[List[float]] = []
-        shift = efermi or 0.0
+        reference = efermi if reference_efermi is None else reference_efermi
+        shift = reference or 0.0
         for b in range(nbands):
             bands.append([(k_spin[k][b] - shift) for k in range(nk)])
         dists = [0.0]
@@ -2343,7 +2370,9 @@ def create_app(test_config: Optional[Dict[str, Any]] = None) -> Flask:
             "kdist": dists,
             "kpoints": kpoints,
             "bands": bands,
-            "efermi": efermi,
+            "efermi": reference,
+            "band_efermi": efermi,
+            "efermi_source": "self_consistent_reference" if reference_efermi is not None else "band_calculation_fallback",
             "nbands": nbands,
             "nkpoints": nk,
         }
@@ -2735,7 +2764,15 @@ def create_app(test_config: Optional[Dict[str, Any]] = None) -> Flask:
         poscar_path = root / "POSCAR"
         if not vasprun_path.exists():
             return jsonify({"available": False, "message": f"band data not found for {variant}"})
-        data = _parse_vasprun_bands(vasprun_path)
+        # A line-mode calculation derives its own E_F from sparse path points.
+        # Use the matching self-consistent calculation saved with the downloadable
+        # Wannier inputs as the common energy reference instead.
+        reference_variant = "soc" if variant == "soc" else "wosoc"
+        reference_path = (
+            Path(app.config["DOWNLOAD_DIR"]) / mat_id / reference_variant / "vasprun.xml"  # type: ignore
+        )
+        reference_efermi = _read_vasprun_efermi(reference_path)
+        data = _parse_vasprun_bands(vasprun_path, reference_efermi)
         if not data:
             return jsonify({"available": False, "message": "failed to parse vasprun.xml"})
         ticks: List[Dict[str, object]] = []
